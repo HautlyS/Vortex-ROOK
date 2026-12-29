@@ -14,11 +14,14 @@ pub fn parse_docx(data: &[u8]) -> Result<DocumentData, String> {
     let mut layer_counter = 0;
     let mut y_offset: f32 = 50.0;
 
-    // Parse document.xml
-    if let Ok(mut file) = archive.by_name("word/document.xml") {
+    // Parse document.xml — a DOCX without it is not a DOCX.
+    {
+        let mut file = archive
+            .by_name("word/document.xml")
+            .map_err(|_| "Invalid DOCX: missing word/document.xml".to_string())?;
         let mut content = String::new();
         file.read_to_string(&mut content).map_err(|e| e.to_string())?;
-        
+
         // Simple XML text extraction
         let paragraphs = extract_paragraphs(&content);
         
@@ -103,13 +106,14 @@ fn extract_paragraphs(xml: &str) -> Vec<String> {
                 tag.push(chars.next().unwrap());
             }
 
-            if tag.starts_with("w:t") && !tag.contains('/') {
+            // Exact w:t only: w:tab, w:tbl, w:tr etc. are not text runs.
+            if (tag == "w:t" || tag.starts_with("w:t ")) && !tag.ends_with('/') {
                 in_text = true;
             } else if tag == "/w:t" {
                 in_text = false;
             } else if tag == "/w:p" {
                 if !current_text.is_empty() {
-                    paragraphs.push(current_text.clone());
+                    paragraphs.push(decode_xml_entities(&current_text));
                     current_text.clear();
                 }
             }
@@ -119,8 +123,77 @@ fn extract_paragraphs(xml: &str) -> Vec<String> {
     }
 
     if !current_text.is_empty() {
-        paragraphs.push(current_text);
+        paragraphs.push(decode_xml_entities(&current_text));
     }
 
     paragraphs
+}
+
+/// Decode XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&#123;`, `&#x7b;`) in a single pass, so `&amp;lt;` stays `&lt;`.
+/// Unknown or malformed entities are left as-is.
+fn decode_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
+            out.push_str(tail);
+            return out;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_entities() {
+        assert_eq!(decode_xml_entities("a &amp; b &lt;x&gt;"), "a & b <x>");
+        assert_eq!(decode_xml_entities("&quot;q&quot; &apos;s&apos;"), "\"q\" 's'");
+        assert_eq!(decode_xml_entities("&#65;&#x42;"), "AB");
+        assert_eq!(decode_xml_entities("&amp;lt;"), "&lt;");
+        assert_eq!(decode_xml_entities("plain & unknown; &"), "plain & unknown; &");
+    }
+
+    #[test]
+    fn test_extract_paragraphs_decodes_and_skips_non_text_tags() {
+        let xml = "<w:p><w:r><w:t>Tom &amp; Jerry</w:t></w:r><w:tab/></w:p>                   <w:p><w:r><w:t xml:space=\"preserve\"> 2 &lt; 3 </w:t></w:r></w:p>";
+        assert_eq!(extract_paragraphs(xml), vec!["Tom & Jerry", " 2 < 3 "]);
+    }
 }

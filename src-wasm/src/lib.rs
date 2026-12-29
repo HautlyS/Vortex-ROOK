@@ -102,6 +102,9 @@ pub fn load_project(data: &[u8]) -> Result<JsValue, JsValue> {
 pub fn save_project(project_js: JsValue) -> Result<Vec<u8>, JsValue> {
     let project: BookProjectData = serde_wasm_bindgen::from_value(project_js)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    if project.document.pages.is_empty() {
+        return Err(JsValue::from_str("No pages to export"));
+    }
     serde_json::to_vec_pretty(&project).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 

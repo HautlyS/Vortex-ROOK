@@ -67,6 +67,27 @@ fn default_image_quality() -> u8 {
     100
 }
 
+/// Validate that there is something to export and that the (optional,
+/// inclusive) page range lies inside `pages`. Returns the effective range.
+fn validate_page_range(
+    pages: &[PageData],
+    page_range: Option<(usize, usize)>,
+) -> Result<(usize, usize), ExportError> {
+    if pages.is_empty() {
+        return Err(ExportError::NoPages);
+    }
+    let range = page_range.unwrap_or((0, pages.len() - 1));
+    if range.0 > range.1 || range.1 >= pages.len() {
+        return Err(ExportError::InvalidPageRange(format!(
+            "Range {}-{} is invalid for {} pages",
+            range.0,
+            range.1,
+            pages.len()
+        )));
+    }
+    Ok(range)
+}
+
 /// Export a document to the specified format
 #[tauri::command]
 pub async fn export_document(
@@ -107,19 +128,7 @@ fn export_pdf_sync(
 ) -> Result<ExportResult, ExportError> {
     use printpdf::*;
 
-    let page_range = options
-        .page_range
-        .unwrap_or((0, pages.len().saturating_sub(1)));
-
-    // Validate page range
-    if page_range.0 > page_range.1 || page_range.1 >= pages.len() {
-        return Err(ExportError::InvalidPageRange(format!(
-            "Range {}-{} is invalid for {} pages",
-            page_range.0,
-            page_range.1,
-            pages.len()
-        )));
-    }
+    let page_range = validate_page_range(pages, options.page_range)?;
 
     let pages_to_export: Vec<_> = pages
         .iter()
@@ -289,18 +298,18 @@ fn render_page_to_pdf(
     Ok(())
 }
 
-/// Parse hex color string to RGB values
+/// Parse a `#rrggbb` (or `rrggbb`) hex color string to RGB values.
+/// Returns `None` for anything else, including non-ASCII input (which must
+/// never be sliced by byte index).
 #[inline]
 fn parse_hex_color(color: &str) -> Option<(u8, u8, u8)> {
-    let color = color.trim_start_matches('#');
-    if color.len() != 6 {
+    let color = color.strip_prefix('#').unwrap_or(color);
+    if color.len() != 6 || !color.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    
-    let r = u8::from_str_radix(&color[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&color[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&color[4..6], 16).ok()?;
-    
+    let r = u8::from_str_radix(color.get(0..2)?, 16).ok()?;
+    let g = u8::from_str_radix(color.get(2..4)?, 16).ok()?;
+    let b = u8::from_str_radix(color.get(4..6)?, 16).ok()?;
     Some((r, g, b))
 }
 
@@ -314,9 +323,7 @@ fn export_docx_sync(
     use docx_rust::document::Paragraph;
     use docx_rust::Docx;
 
-    let page_range = options
-        .page_range
-        .unwrap_or((0, pages.len().saturating_sub(1)));
+    let page_range = validate_page_range(pages, options.page_range)?;
 
     let mut docx = Docx::default();
 
@@ -356,16 +363,18 @@ fn export_bookproj_sync(
     pages: &[PageData],
     output_path: &str,
     metadata: &DocumentMetadata,
-    _options: &ExportOptions,
+    options: &ExportOptions,
 ) -> Result<ExportResult, ExportError> {
+    let page_range = validate_page_range(pages, options.page_range)?;
+    let selected: Vec<PageData> = pages[page_range.0..=page_range.1].to_vec();
     let project = BookProjectData {
         format: "bookproj".to_string(),
         version: "1.0.0".to_string(),
         metadata: metadata.clone(),
         document: crate::models::DocumentData {
-            page_width: pages.first().map(|p| p.width).unwrap_or(612.0),
-            page_height: pages.first().map(|p| p.height).unwrap_or(792.0),
-            pages: pages.to_vec(),
+            page_width: selected.first().map(|p| p.width).unwrap_or(612.0),
+            page_height: selected.first().map(|p| p.height).unwrap_or(792.0),
+            pages: selected,
         },
         settings: crate::models::ProjectSettings {
             default_font: Some("Arial".to_string()),
@@ -401,6 +410,9 @@ pub async fn save_project(
     project: BookProjectData,
     output_path: String,
 ) -> Result<ExportResult, String> {
+    if project.document.pages.is_empty() {
+        return Err(ExportError::NoPages.to_string());
+    }
     let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
 
     let mut file = File::create(&output_path).map_err(|e| e.to_string())?;
@@ -429,6 +441,30 @@ mod tests {
         assert_eq!(options.image_quality, 100);
         assert!(!options.compress_text);
         assert!(!options.create_layers);
+    }
+
+    #[test]
+    fn test_parse_hex_color() {
+        assert_eq!(parse_hex_color("#ff8000"), Some((255, 128, 0)));
+        assert_eq!(parse_hex_color("00ff00"), Some((0, 255, 0)));
+        assert_eq!(parse_hex_color("#fff"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color("##ff8000"), None);
+        // 6 bytes but non-ASCII: byte-index slicing used to panic here.
+        assert_eq!(parse_hex_color("a\u{e9}aaa"), None);
+        assert_eq!(parse_hex_color("\u{e9}\u{e9}\u{e9}"), None);
+    }
+
+    #[test]
+    fn test_validate_page_range() {
+        assert!(matches!(
+            validate_page_range(&[], None),
+            Err(ExportError::NoPages)
+        ));
+        assert!(matches!(
+            validate_page_range(&[], Some((0, 0))),
+            Err(ExportError::NoPages)
+        ));
     }
 
     #[test]

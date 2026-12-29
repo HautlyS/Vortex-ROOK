@@ -25,6 +25,9 @@ thiserror = "1"
 lazy_static = "1.5"
 pdfium-render = "0.8"
 base64 = "0.22"
+# ChaCha20-Poly1305 AEAD + OS CSPRNG for permission tokens (already in the
+# dependency tree via reqwest/rustls; promoted to a direct dependency)
+ring = "0.17"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 docx-rust = "0.1"
 printpdf = "0.7"

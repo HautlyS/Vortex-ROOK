@@ -10,6 +10,9 @@ pub fn export_bookproj(
     pages: &[PageData],
     metadata: &DocumentMetadata,
 ) -> Result<Vec<u8>, String> {
+    if pages.is_empty() {
+        return Err("No pages to export".to_string());
+    }
     let project = BookProjectData {
         format: "bookproj".to_string(),
         version: "1.0.0".to_string(),
@@ -29,6 +32,9 @@ pub fn export_docx(
     pages: &[PageData],
     _metadata: &DocumentMetadata,
 ) -> Result<Vec<u8>, String> {
+    if pages.is_empty() {
+        return Err("No pages to export".to_string());
+    }
     let mut buffer = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(&mut buffer);
     let options = SimpleFileOptions::default();
@@ -60,9 +66,12 @@ pub fn export_docx(
 
 fn generate_document_xml(pages: &[PageData]) -> String {
     let mut body = String::new();
-    
-    for page in pages {
-        for layer in &page.layers {
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        // Hidden layers are not exported; visible ones keep z-order.
+        let mut layers: Vec<_> = page.layers.iter().filter(|l| l.visible).collect();
+        layers.sort_by_key(|l| l.z_index);
+        for layer in layers {
             if layer.layer_type == "text" {
                 if let Some(content) = &layer.content {
                     body.push_str(&format!(
@@ -72,8 +81,10 @@ fn generate_document_xml(pages: &[PageData]) -> String {
                 }
             }
         }
-        // Page break between pages
-        body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+        // Page break between pages only — never a trailing blank page.
+        if page_idx + 1 < pages.len() {
+            body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+        }
     }
 
     format!(
