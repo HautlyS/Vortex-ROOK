@@ -88,22 +88,16 @@ pub fn get_rtc_config() -> RtcConfig {
     RtcConfig::default()
 }
 
-/// Generate a unique peer ID
+/// Generate a unique peer ID from the OS CSPRNG
 #[tauri::command]
 pub fn generate_peer_id() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    
-    let state = RandomState::new();
-    let mut hasher = state.build_hasher();
-    hasher.write_u128(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-    );
-    format!("peer-{:012x}", hasher.finish())
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("OS CSPRNG unavailable");
+    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("peer-{}", &hex[..12])
 }
 
 /// Create a join message

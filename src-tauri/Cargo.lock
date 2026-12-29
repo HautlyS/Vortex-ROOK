@@ -4222,6 +4222,7 @@ dependencies = [
  "rayon",
  "regex-lite",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tauri",

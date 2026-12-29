@@ -136,10 +136,13 @@ impl ImageHandler {
     /// Get thumbnail for an image
     pub fn get_thumbnail(&mut self, image_id: &str) -> Result<Vec<u8>, ImageError> {
         // First check if thumbnail exists
-        if let Some(entry) = self.cache.get(image_id) {
-            if let Some(ref thumb) = entry.thumbnail {
-                return Ok(thumb.to_vec());
-            }
+        if let Some(thumb) = self
+            .cache
+            .get(image_id)
+            .and_then(|e| e.thumbnail.as_ref().map(|t| t.to_vec()))
+        {
+            self.update_access_order(image_id);
+            return Ok(thumb);
         }
         
         // Generate thumbnail if not cached
@@ -151,11 +154,16 @@ impl ImageHandler {
         let thumbnail = generate_thumbnail(&entry.data, entry.width, entry.height)
             .ok_or(ImageError::ThumbnailFailed)?;
         
-        // Store thumbnail (need to get mutable reference)
-        if let Some(entry) = self.cache.get_mut(image_id) {
-            let thumb_size = thumbnail.len();
-            entry.thumbnail = Some(thumbnail.clone().into_boxed_slice());
-            self.total_size += thumb_size;
+        self.update_access_order(image_id);
+        // Store thumbnail only if it keeps the cache within its cap;
+        // otherwise return it uncached rather than exceeding MAX_CACHE_SIZE.
+        if self.total_size.saturating_add(thumbnail.len()) <= MAX_CACHE_SIZE {
+            if let Some(entry) = self.cache.get_mut(image_id) {
+                if entry.thumbnail.is_none() {
+                    self.total_size += thumbnail.len();
+                    entry.thumbnail = Some(thumbnail.clone().into_boxed_slice());
+                }
+            }
         }
         
         Ok(thumbnail)
@@ -164,8 +172,12 @@ impl ImageHandler {
     /// Get raw image bytes
     #[inline]
     pub fn get_image_bytes(&mut self, image_id: &str) -> Option<Vec<u8>> {
+        // Only hits may touch the LRU order; misses must not pollute it
+        // (a miss entry would later be "evicted" without freeing anything,
+        // and unbounded distinct miss ids would grow access_order forever).
+        let data = self.cache.get(image_id).map(|e| e.data.to_vec())?;
         self.update_access_order(image_id);
-        self.cache.get(image_id).map(|e| e.data.to_vec())
+        Some(data)
     }
 
     /// Get image metadata without copying data
@@ -189,6 +201,12 @@ impl ImageHandler {
         height: u32,
     ) {
         let data_size = data.len();
+        // A single image larger than the whole cache can never fit:
+        // refuse it instead of evicting everything and still exceeding
+        // the cap. Any previous entry under this id is left untouched.
+        if data_size > MAX_CACHE_SIZE {
+            return;
+        }
         let format = ImageFormat::from_bytes(&data);
 
         // Remove old entry if exists
@@ -198,7 +216,7 @@ impl ImageHandler {
         }
 
         // Evict if needed
-        if self.total_size + data_size > MAX_CACHE_SIZE {
+        if self.total_size.saturating_add(data_size) > MAX_CACHE_SIZE {
             self.evict_lru(data_size);
         }
 
@@ -222,7 +240,9 @@ impl ImageHandler {
 
     /// Evict least recently used entries
     fn evict_lru(&mut self, needed_size: usize) {
-        while self.total_size + needed_size > MAX_CACHE_SIZE && !self.access_order.is_empty() {
+        while self.total_size.saturating_add(needed_size) > MAX_CACHE_SIZE
+            && !self.access_order.is_empty()
+        {
             let oldest = self.access_order.remove(0);
             if let Some(entry) = self.cache.remove(&oldest) {
                 self.total_size = self.total_size.saturating_sub(entry.size());
@@ -549,5 +569,26 @@ mod tests {
 
         assert_eq!(handler.cache_count(), 3);
         assert_eq!(handler.total_cache_size(), 9); // 3 + 4 + 2
+    }
+    #[test]
+    fn test_cache_miss_does_not_pollute_lru() {
+        let mut handler = ImageHandler::new();
+        handler.cache_image("img1", vec![1, 2, 3]);
+        assert!(handler.get_image_bytes("missing").is_none());
+        assert!(handler.get_image_bytes("also-missing").is_none());
+        assert_eq!(handler.access_order, vec!["img1".to_string()]);
+    }
+
+    #[test]
+    fn test_oversized_image_is_not_cached() {
+        let mut handler = ImageHandler::new();
+        handler.cache_image("keep", vec![1, 2, 3]);
+        handler.cache_image("huge", vec![0u8; MAX_CACHE_SIZE + 1]);
+        assert!(!handler.has_image("huge"));
+        assert!(handler.has_image("keep"));
+        assert_eq!(handler.total_cache_size(), 3);
+        // Replacing an entry with an oversized image keeps the old entry.
+        handler.cache_image("keep", vec![0u8; MAX_CACHE_SIZE + 1]);
+        assert_eq!(handler.get_image_bytes("keep"), Some(vec![1, 2, 3]));
     }
 }
